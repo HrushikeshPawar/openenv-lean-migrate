@@ -17,7 +17,7 @@ uv run pytest -q
 # Run a single test file
 uv run pytest tests/test_env_grader.py -q
 
-# Run deterministic baseline (scores 1.000 on all tasks)
+# Run deterministic baseline (scores clamp to 0.990 on all tasks)
 uv run python baseline/run_baseline.py
 
 # Run full step-by-step replay of all three tasks
@@ -81,12 +81,12 @@ Backend selection: `lean_backend/kimina_backend.py:get_backend()` reads the `LEA
 
 `env/state.py:EpisodeState.apply()` is the central dispatch. It handles four action types:
 
-- `inspect` → returns `FunctionSpec.source_fragment` (free, zero reward)
-- `analyze_deps` → returns dependency graph and topological order (free, zero reward)
+- `inspect` → returns `FunctionSpec.source_fragment` (small shaping reward)
+- `analyze_deps` → returns dependency graph and topological order (small shaping reward)
 - `run_tests` → runs `candidate_code` against sample cases via subprocess (small negative reward on failure)
 - `submit` → runs the full IR + Lean verification pipeline (positive reward on pass, -0.05 on rejection)
 
-Reward for a successful submit: `1.0 / total_function_count`. Episode ends when all functions are verified or `max_steps` is reached.
+Reward for a successful submit: `1.0 / total_function_count`. Exported scores clamp below `1.0` for validator compatibility. Episode ends when all functions are verified or `max_steps` is reached.
 
 ### Server and Client
 

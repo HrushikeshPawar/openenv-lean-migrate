@@ -61,9 +61,10 @@ It also includes an embedded `reward_details` object so the environment can expo
 
 Rewards are shaped to reflect partial progress:
 
-* `inspect` and `analyze_deps` are free and return zero reward.
+* `inspect` and `analyze_deps` return small shaping rewards.
 * `run_tests` provides a lightweight signal from sample-case execution.
 * `submit` gives positive reward when Lean accepts the candidate and a small penalty on rejection.
+* Exported scores are clamped below `1.0` for validator compatibility.
 
 `payment_saga` also supports a proof-only submission for the `no_double_charge` theorem.
 
@@ -99,10 +100,10 @@ The deterministic baseline uses the canonical Lean fragments shipped with the ta
 
 | Task             | Score   |
 | ---------------- | ------- |
-| `rbac_auth`      | `1.000` |
-| `pricing_engine` | `1.000` |
-| `payment_saga`   | `1.000` |
-| `overall`        | `1.000` |
+| `rbac_auth`      | `0.990` |
+| `pricing_engine` | `0.990` |
+| `payment_saga`   | `0.990` |
+| `overall`        | `0.990` |
 
 ## Full Playthrough
 
