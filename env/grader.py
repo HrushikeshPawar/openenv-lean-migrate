@@ -563,20 +563,22 @@ def run_candidate_tests(
         )
 
     passed_count = sum(1 for result in comparisons if result.passed)
-    failed_results = [result for result in comparisons if not result.passed]
+    cases_with_results = list(zip(cases, comparisons))
+    failed_pairs = [(case, r) for case, r in cases_with_results if not r.passed]
     feedback_lines = [
         f"run_tests for '{function_spec.name}': {passed_count}/{len(cases)} cases passed.",
     ]
-    if failed_results:
+    if failed_pairs:
         feedback_lines.append("Failures:")
-        for index, result in enumerate(failed_results[:3], start=1):
+        for index, (case, result) in enumerate(failed_pairs[:3], start=1):
+            args_repr = ", ".join(repr(a) for a in case.args)
             if result.error:
                 feedback_lines.append(
-                    f"  {index}. error: {result.error} | expected={result.expected!r}"
+                    f"  {index}. input=({args_repr}) error: {result.error}"
                 )
             else:
                 feedback_lines.append(
-                    f"  {index}. expected={result.expected!r} actual={result.actual!r}"
+                    f"  {index}. input=({args_repr}) expected={result.expected!r} actual={result.actual!r}"
                 )
 
     return TestRunResult(

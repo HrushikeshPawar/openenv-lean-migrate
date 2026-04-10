@@ -20,6 +20,7 @@ from .models import (
     RunTestsAction,
     SubmitAction,
 )
+from .target_snippets import dependency_closure
 from .tasks import Task
 from .verification_ir import build_verification_ir
 from ..lean_backend.interface import LeanBackend
@@ -41,6 +42,7 @@ class EpisodeState:
     last_tests_total: int | None = None
     last_reward_details: LeanMigrateReward | None = None
     cumulative_score: float = 0.0
+    verified_snippets: dict[str, str] = field(default_factory=dict)
 
     @classmethod
     def from_task(
@@ -172,6 +174,16 @@ class EpisodeState:
             },
         )
 
+    def _bundle_with_deps(self, function_name: str, snippet: str) -> str:
+        """Prepend verified dependency snippets to the given code snippet."""
+        parts = [
+            self.verified_snippets[dep]
+            for dep in dependency_closure(self.task, function_name)
+            if dep in self.verified_snippets
+        ]
+        parts.append(snippet)
+        return "\n\n".join(parts).strip()
+
     def _handle_inspect(
         self, action: InspectAction
     ) -> tuple[float, str, bool | None, dict[str, float]]:
@@ -184,7 +196,14 @@ class EpisodeState:
                 build_breakdown(0.0),
             )
 
-        feedback = function_spec.source_fragment
+        feedback = (
+            f"Function: {function_spec.name}\n"
+            f"Description: {function_spec.description}\n"
+            f"Depends on: {function_spec.depends_on or ['(none)']}\n"
+            f"Proof required: {function_spec.is_proof_required}\n\n"
+            f"Source ({self.task.source_language}):\n{function_spec.source_fragment}\n\n"
+            f"Lean spec:\n{function_spec.lean_fragment}\n"
+        )
         return 0.0, feedback, None, build_breakdown(0.0)
 
     def _handle_analyze_deps(
@@ -235,7 +254,8 @@ class EpisodeState:
                 build_breakdown(0.0),
             )
 
-        result = run_candidate_tests(self.task, function_spec, action.candidate_code)
+        bundled_code = self._bundle_with_deps(action.function_name, action.candidate_code)
+        result = run_candidate_tests(self.task, function_spec, bundled_code)
         feedback = result.feedback
         self.last_tests_passed = result.tests_passed
         self.last_tests_total = result.tests_total
@@ -283,12 +303,13 @@ class EpisodeState:
             if not target_code:
                 return (
                     -0.05,
-                    f"'{action.function_name}' requires target_code before submitting.",
+                    f"'{action.function_name}' has no code to submit. Run `run_tests` first so the system can record your implementation.",
                     None,
                     build_breakdown(0.0),
                 )
 
-            ir_result = build_verification_ir(self.task, function_spec, target_code)
+            bundled_target = self._bundle_with_deps(action.function_name, target_code)
+            ir_result = build_verification_ir(self.task, function_spec, bundled_target)
             if not ir_result.ready or ir_result.lean_code is None:
                 if ir_result.run_result is not None:
                     self.last_tests_passed = ir_result.run_result.tests_passed
@@ -361,6 +382,8 @@ class EpisodeState:
         if result.passed:
             self.verified.add(action.function_name)
             self.failing.pop(action.function_name, None)
+            if not function_spec.is_proof_required and action.target_code:
+                self.verified_snippets[action.function_name] = action.target_code
             reward_value = score_step_reward(True, len(self.task.functions))
             if function_spec.is_proof_required:
                 breakdown = build_breakdown(1.0, proof=1.0)

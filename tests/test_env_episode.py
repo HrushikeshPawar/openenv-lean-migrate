@@ -8,8 +8,9 @@ from lean_migrate.env.models import (
     RunTestsAction,
     SubmitAction,
 )
-from lean_migrate.env.target_snippets import TASK_TARGET_SNIPPETS, build_submission_bundle
+from lean_migrate.env.target_snippets import TASK_TARGET_SNIPPETS
 from lean_migrate.env.state import EpisodeState
+from lean_migrate.env.submission_parsers import build_submission_provenance
 from lean_migrate.env.tasks import get_task
 from lean_migrate.env.verification_ir import build_verification_ir
 from lean_migrate.server.lean_migrate_environment import LeanMigrateEnvironment
@@ -37,7 +38,10 @@ def test_inspect_action() -> None:
     observation, reward, done, info = state.apply(action)
 
     assert reward.score == 0.0
-    assert reward.feedback.startswith("def find_role")
+    assert "Description:" in reward.feedback
+    assert "Source (python):" in reward.feedback
+    assert "Lean spec:" in reward.feedback
+    assert "def find_role" in reward.feedback
     assert not done
     assert info["step"] == 1
     assert observation.last_action_type == "inspect"
@@ -135,6 +139,47 @@ def test_submit_accepts_sample_checked_code() -> None:
     assert not done
 
 
+def test_submit_accepts_typescript_return_annotation() -> None:
+    task = get_task("rbac_auth")
+    function_spec = task.get_function("findRole")
+    assert function_spec is not None
+
+    result = build_verification_ir(
+        task,
+        function_spec,
+        """
+export function findRole(roles: Role[], name: string): Role | null {
+  return roles.find((role) => role.name === name) ?? null;
+}
+""".strip(),
+    )
+
+    assert result.ready
+    assert result.provenance is not None
+    assert result.provenance.parse_ok
+    assert result.provenance.parser.startswith("tree-sitter.")
+    assert result.lean_code is not None
+
+
+def test_tree_sitter_parser_handles_async_typescript() -> None:
+    task = get_task("rbac_auth")
+    function_spec = task.get_function("findRole")
+    assert function_spec is not None
+
+    provenance = build_submission_provenance(
+        task,
+        function_spec,
+        """
+export async function findRole(roles: Role[], name: string): Role | null {
+  return roles.find((role) => role.name === name) ?? null;
+}
+""".strip(),
+    )
+
+    assert provenance.parse_ok
+    assert provenance.parser.startswith("tree-sitter.")
+
+
 def test_submit_rejects_wrong_code() -> None:
     task = get_task("pricing_engine")
     state = EpisodeState.from_task(task)
@@ -181,7 +226,6 @@ def test_submit_accepts_rbac_dependency_bundle() -> None:
     task = get_task("rbac_auth")
     state = EpisodeState.from_task(task)
     target_snippets = TASK_TARGET_SNIPPETS["rbac_auth"]
-    verified_target_snippets: dict[str, str] = {}
 
     for function_name in ["findRole", "hasDirectPermission"]:
         action = SubmitAction(
@@ -192,17 +236,12 @@ def test_submit_accepts_rbac_dependency_bundle() -> None:
         _, reward, done, _ = state.apply(action)
         assert reward.score > 0.0
         assert not done
-        verified_target_snippets[function_name] = target_snippets[function_name]
 
+    # Pass only the bare snippet — state auto-bundles verified deps
     action = SubmitAction(
         type="submit",
         function_name="canAccess",
-        target_code=build_submission_bundle(
-            task,
-            "canAccess",
-            verified_target_snippets,
-            target_snippets["canAccess"],
-        ),
+        target_code=target_snippets["canAccess"],
     )
 
     observation, reward, done, _ = state.apply(action)
