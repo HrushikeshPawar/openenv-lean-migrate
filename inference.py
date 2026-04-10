@@ -32,12 +32,14 @@ from lean_migrate.server.lean_migrate_environment import LeanMigrateEnvironment
 
 load_dotenv()  # Load environment variables from .env file
 
-API_BASE_URL = os.getenv("API_BASE_URL", "https://router.huggingface.co/v1")
-MODEL_NAME = os.getenv("MODEL_NAME", "Qwen/Qwen2.5-72B-Instruct")
+API_BASE_URL = os.getenv(
+    "API_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai/"
+)
+MODEL_NAME = os.getenv("MODEL_NAME", "gemini-3.1-flash-lite-preview")
 # Prefer the documented Hugging Face token, but keep the Gemini env var as a
 # fallback for older local setups.
 # API_KEY = os.getenv("HF_TOKEN")
-API_KEY = os.getenv("GEMINI_API_KEY")
+API_KEY = os.getenv("HF_TOKEN") or os.getenv("GEMINI_API_KEY")
 TASK_ID = os.getenv("TASK_ID")
 MAX_STEPS = int(os.getenv("MAX_STEPS", "50"))
 TEMPERATURE = float(os.getenv("TEMPERATURE", "0.2"))
