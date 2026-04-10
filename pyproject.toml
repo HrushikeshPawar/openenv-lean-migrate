@@ -23,6 +23,8 @@ dependencies = [
     "pytest>=9.0.2",
     "rich>=14.3.3",
     "dotenv>=0.9.9",
+    "tree-sitter>=0.25.2",
+    "tree-sitter-typescript>=0.23.2",
 ]
 
 [project.optional-dependencies]
@@ -45,3 +47,9 @@ lean_migrate = "."
 "lean_migrate.server" = "server"
 "lean_migrate.env" = "env"
 "lean_migrate.lean_backend" = "lean_backend"
+
+[dependency-groups]
+dev = [
+    "ipykernel>=7.2.0",
+    "ipywidgets>=8.1.8",
+]
