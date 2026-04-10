@@ -11,7 +11,7 @@ tags:
   - openenv
 ---
 
-LeanMigrate is a code-migration environment where an agent migrates real business logic one function at a time. Lean 4 is the verifier, and the live environment now builds an internal verification IR from the submitted target code before Lean checks it against the formal specification.
+LeanMigrate is a code-migration environment where an agent migrates real business logic one function at a time. Lean 4 is the verifier, and the live environment now builds an internal verification IR from the submitted target code using Python `ast` for Python and tree-sitter for TypeScript before Lean checks it against the formal specification.
 
 ## Tasks
 
@@ -91,7 +91,7 @@ TASK_ID=rbac_auth \
 uv run python inference.py
 ```
 
-`inference.py` uses the OpenAI client against the Hugging Face router with `Qwen/Qwen2.5-72B-Instruct`. It reads credentials from `HF_TOKEN` and emits structured stdout logs in the required `[START]`, `[STEP]`, `[END]` format.
+`inference.py` uses the OpenAI client against the Hugging Face router with `Qwen/Qwen2.5-72B-Instruct`. It reads credentials from `HF_TOKEN` and emits structured stdout logs in the required `[START]`, `[STEP]`, `[END]` format. The TypeScript submission path is parsed with tree-sitter, which keeps the verifier extensible for future languages like C++ and Rust.
 
 ## Baseline
 
@@ -136,7 +136,7 @@ The Docker image builds the Lean 4 artifacts with `lake build`, installs the Pyt
 
 ### RBAC TypeScript Testing
 
-`run_tests` looks for `tsx`, `ts-node`, or `node` on the machine running the grader. This only applies to `rbac_auth`, which is the only task that targets TypeScript. The other two tasks, `pricing_engine` and `payment_saga`, still run through the Python grader path.
+`run_tests` looks for `tsx`, `ts-node`, or `node` on the machine running the grader. This only applies to `rbac_auth`, which is the only task that targets TypeScript today. The other two tasks, `pricing_engine` and `payment_saga`, still run through the Python grader path.
 
 If you are testing `rbac_auth` on your host machine, install a Node runtime first:
 
