@@ -19,6 +19,8 @@ from .verification_semantics import (
 )
 
 RUN_TESTS_MARKER = "__LEANMIGRATE_RUN_TESTS__"
+MIN_DISPLAY_SCORE = 0.01
+MAX_DISPLAY_SCORE = 0.99
 
 
 @dataclass(frozen=True)
@@ -51,18 +53,26 @@ def score_step_reward(
     success: bool, total_count: int, failure_penalty: float = -0.05
 ) -> float:
     if success and total_count > 0:
-        return 1.0 / total_count
+        return clamp_open_unit(1.0 / total_count)
     return failure_penalty
+
+
+def clamp_open_unit(value: float) -> float:
+    if value <= MIN_DISPLAY_SCORE:
+        return MIN_DISPLAY_SCORE
+    if value >= MAX_DISPLAY_SCORE:
+        return MAX_DISPLAY_SCORE
+    return value
 
 
 def build_breakdown(
     functional: float, property_score: float | None = None, proof: float | None = None
 ) -> dict[str, float]:
-    breakdown = {"functional": functional}
+    breakdown = {"functional": clamp_open_unit(functional)}
     if property_score is not None:
-        breakdown["property"] = property_score
+        breakdown["property"] = clamp_open_unit(property_score)
     if proof is not None:
-        breakdown["proof"] = proof
+        breakdown["proof"] = clamp_open_unit(proof)
     return breakdown
 
 

@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from lean_migrate.env.grader import oracle_result
+from lean_migrate.env.grader import clamp_open_unit, oracle_result
 from lean_migrate.env.models import (
     AnalyzeDepsAction,
     InspectAction,
@@ -55,15 +55,17 @@ def log_step(
     action_str = json.dumps(action)
     feedback_value = " ".join(feedback.split()) if feedback else "null"
     print(
-        f"[STEP] step={step} action={action_str} reward={reward:.2f} done={str(done).lower()} feedback={feedback_value}",
+        f"[STEP] step={step} action={action_str} reward={clamp_open_unit(reward):.2f} done={str(done).lower()} feedback={feedback_value}",
         flush=True,
     )
 
 
 def log_end(success: bool, steps: int, score: float, rewards: list[float]) -> None:
-    rewards_value = ",".join(f"{reward:.2f}" for reward in rewards)
+    rewards_value = ",".join(
+        f"{clamp_open_unit(reward):.2f}" for reward in rewards
+    )
     print(
-        f"[END] success={str(success).lower()} steps={steps} score={score:.2f} rewards={rewards_value}",
+        f"[END] success={str(success).lower()} steps={steps} score={clamp_open_unit(score):.2f} rewards={rewards_value}",
         flush=True,
     )
 

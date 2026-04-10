@@ -1,6 +1,11 @@
 from __future__ import annotations
 
-from .grader import build_breakdown, build_lean_sample_checks, run_candidate_tests
+from .grader import (
+    build_breakdown,
+    build_lean_sample_checks,
+    clamp_open_unit,
+    run_candidate_tests,
+)
 from .models import (
     AnalyzeDepsAction,
     InspectAction,
@@ -27,6 +32,7 @@ __all__ = [
     "Task",
     "build_breakdown",
     "build_lean_sample_checks",
+    "clamp_open_unit",
     "get_task",
     "list_tasks",
     "run_candidate_tests",

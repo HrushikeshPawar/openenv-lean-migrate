@@ -10,6 +10,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from lean_migrate.env.models import SubmitAction
+from lean_migrate.env.grader import clamp_open_unit
 from lean_migrate.env.target_snippets import (
     TASK_TARGET_SNIPPETS,
     build_submission_bundle,
@@ -68,10 +69,10 @@ def submit_task(task_id: str, verbose: bool = True) -> float:
 
         observation = env.step(action)
         reward_details = observation.reward_details
-        score = float(observation.progress)
+        score = clamp_open_unit(float(observation.progress))
 
         if verbose:
-            print(f"  reward={observation.reward:.3f}")
+            print(f"  reward={clamp_open_unit(float(observation.reward or 0.0)):.3f}")
             if reward_details is not None:
                 print(f"  feedback={reward_details.feedback.splitlines()[0]}")
             print(f"  progress={score:.3f}")
@@ -82,7 +83,7 @@ def submit_task(task_id: str, verbose: bool = True) -> float:
         if not function_spec.is_proof_required:
             verified_target_snippets[function_name] = target_snippets[function_name]
 
-    return score
+    return clamp_open_unit(score)
 
 
 def main() -> None:

@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from openenv.core.env_server.types import State
 
 from .grader import (
+    clamp_open_unit,
     build_breakdown,
     run_candidate_tests,
     score_progress,
@@ -25,6 +26,11 @@ from .tasks import Task
 from .verification_ir import build_verification_ir
 from ..lean_backend.interface import LeanBackend
 from ..lean_backend.kimina_backend import get_backend
+
+
+INSPECT_REWARD = 0.05
+ANALYZE_DEPS_REWARD = 0.05
+RUN_TESTS_SUCCESS_REWARD = 0.10
 
 
 @dataclass
@@ -130,15 +136,15 @@ class EpisodeState:
             )
         else:
             reward_value, feedback, proof_compiled, breakdown = (
-                0.0,
+                clamp_open_unit(0.0),
                 "Unknown action type.",
                 None,
-                {"functional": 0.0},
+                build_breakdown(clamp_open_unit(0.0)),
             )
 
         self.last_feedback = feedback
         self.last_step_reward = reward_value
-        self.cumulative_score = self.progress
+        self.cumulative_score = clamp_open_unit(self.progress)
         done = self.progress >= 1.0 or self.step_count >= self.task.max_steps
 
         function_name = getattr(action, "function_name", "")
@@ -190,10 +196,10 @@ class EpisodeState:
         function_spec = self.task.get_function(action.function_name)
         if function_spec is None:
             return (
-                0.0,
+                clamp_open_unit(0.0),
                 f"Function '{action.function_name}' not found in this task.",
                 None,
-                build_breakdown(0.0),
+                build_breakdown(clamp_open_unit(0.0)),
             )
 
         feedback = (
@@ -204,7 +210,7 @@ class EpisodeState:
             f"Source ({self.task.source_language}):\n{function_spec.source_fragment}\n\n"
             f"Lean spec:\n{function_spec.lean_fragment}\n"
         )
-        return 0.0, feedback, None, build_breakdown(0.0)
+        return INSPECT_REWARD, feedback, None, build_breakdown(INSPECT_REWARD)
 
     def _handle_analyze_deps(
         self, action: AnalyzeDepsAction
@@ -212,10 +218,10 @@ class EpisodeState:
         function_spec = self.task.get_function(action.function_name)
         if function_spec is None:
             return (
-                0.0,
+                clamp_open_unit(0.0),
                 f"Function '{action.function_name}' not found.",
                 None,
-                build_breakdown(0.0),
+                build_breakdown(clamp_open_unit(0.0)),
             )
 
         dependencies = function_spec.depends_on
@@ -240,7 +246,9 @@ class EpisodeState:
             + f"\n\nMigration plan:\n"
             + "\n".join(plan_lines)
         )
-        return 0.0, feedback, None, build_breakdown(0.0)
+        return ANALYZE_DEPS_REWARD, feedback, None, build_breakdown(
+            ANALYZE_DEPS_REWARD
+        )
 
     def _handle_run_tests(
         self, action: RunTestsAction
@@ -248,10 +256,10 @@ class EpisodeState:
         function_spec = self.task.get_function(action.function_name)
         if function_spec is None:
             return (
-                0.0,
+                clamp_open_unit(0.0),
                 f"Function '{action.function_name}' not found.",
                 None,
-                build_breakdown(0.0),
+                build_breakdown(clamp_open_unit(0.0)),
             )
 
         bundled_code = self._bundle_with_deps(action.function_name, action.candidate_code)
@@ -260,7 +268,7 @@ class EpisodeState:
         self.last_tests_passed = result.tests_passed
         self.last_tests_total = result.tests_total
         reward_value = (
-            0.0
+            RUN_TESTS_SUCCESS_REWARD
             if result.passed
             else -0.01 * max(1, result.tests_total - result.tests_passed)
         )

@@ -24,6 +24,7 @@ from lean_migrate.env.models import (  # noqa: E402  # type: ignore
     RunTestsAction,
     SubmitAction,
 )
+from lean_migrate.env.grader import clamp_open_unit  # noqa: E402  # type: ignore
 from lean_migrate.env.target_snippets import (  # noqa: E402  # type: ignore
     TASK_TARGET_SNIPPETS,
     build_submission_bundle,
@@ -223,7 +224,7 @@ def _print_step_input(action_label: str, **fields: str | None) -> None:
 
 
 def _print_observation(action_label: str, observation) -> None:
-    reward = float(observation.reward or 0.0)
+    reward = clamp_open_unit(float(observation.reward or 0.0))
     status_style = (
         "green"
         if observation.reward_details
@@ -234,7 +235,7 @@ def _print_observation(action_label: str, observation) -> None:
         ("reward=", "bold cyan"),
         f"{reward:.3f}  ",
         ("progress=", "bold cyan"),
-        f"{observation.progress:.3f}  ",
+        f"{clamp_open_unit(float(observation.progress)):.3f}  ",
         ("done=", "bold cyan"),
         str(observation.done).lower(),
     )
@@ -404,13 +405,13 @@ def _run_task(task_id: str, verbose: bool = True) -> float:
                     task_id,
                     "\n",
                     ("progress=", "bold cyan"),
-                    f"{observation.progress:.3f}",
+                    f"{clamp_open_unit(float(observation.progress)):.3f}",
                 ),
                 border_style="green",
             )
         )
 
-    return float(observation.progress)
+    return clamp_open_unit(float(observation.progress))
 
 
 def main(argv: Sequence[str] | None = None) -> None:
