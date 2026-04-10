@@ -1,6 +1,10 @@
 from __future__ import annotations
 
-from lean_migrate.env.grader import build_lean_sample_checks, run_candidate_tests
+from lean_migrate.env.grader import (
+    build_lean_sample_checks,
+    clamp_open_unit,
+    run_candidate_tests,
+)
 from lean_migrate.env.tasks import get_task, list_tasks
 
 
@@ -74,3 +78,9 @@ def subtotal(order):
     assert result.tests_passed == 0
     assert result.tests_total == 10
     assert "run_tests failed" in result.feedback or "0/10" in result.feedback
+
+
+def test_clamp_open_unit_keeps_scores_in_open_interval() -> None:
+    assert clamp_open_unit(0.0) == 0.01
+    assert clamp_open_unit(1.0) == 0.99
+    assert clamp_open_unit(0.42) == 0.42

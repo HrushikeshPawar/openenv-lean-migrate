@@ -37,7 +37,7 @@ def test_inspect_action() -> None:
 
     observation, reward, done, info = state.apply(action)
 
-    assert reward.score == 0.0
+    assert reward.score == 0.05
     assert "Description:" in reward.feedback
     assert "Source (python):" in reward.feedback
     assert "Lean spec:" in reward.feedback
@@ -45,7 +45,7 @@ def test_inspect_action() -> None:
     assert not done
     assert info["step"] == 1
     assert observation.last_action_type == "inspect"
-    assert observation.reward == 0.0
+    assert observation.reward == 0.05
     assert observation.reward_details is not None
 
 
@@ -56,7 +56,7 @@ def test_analyze_deps_action() -> None:
 
     _, reward, done, _ = state.apply(action)
 
-    assert reward.score == 0.0
+    assert reward.score == 0.05
     assert "Dependency graph:" in reward.feedback
     assert "Migration plan:" in reward.feedback
     assert not done
@@ -92,11 +92,11 @@ def subtotal(order):
 
     _, reward, _, _ = state.apply(action)
 
-    assert reward.score == 0.0
+    assert reward.score == 0.10
     assert reward.tests_passed == 10
     assert reward.tests_total == 10
     assert "10/10" in reward.feedback
-    assert reward.breakdown["property"] == 1.0
+    assert reward.breakdown["property"] == 0.99
 
 
 def test_run_tests_scores_property_checks_for_failures() -> None:
@@ -116,7 +116,7 @@ def subtotal(order):
     assert reward.score == -0.1
     assert reward.tests_passed == 0
     assert reward.tests_total == 10
-    assert reward.breakdown["property"] == 0.0
+    assert reward.breakdown["property"] == 0.01
 
 
 def test_submit_accepts_sample_checked_code() -> None:
