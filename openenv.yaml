@@ -1,0 +1,7 @@
+spec_version: 1
+name: lean_migrate
+type: space
+runtime: fastapi
+app: lean_migrate.server.app:app
+port: 8000
+

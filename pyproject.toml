@@ -1,0 +1,47 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
+[build-system]
+requires = ["setuptools>=45", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "openenv-lean_migrate"
+version = "0.1.0"
+description = "Lean Migrate environment for OpenEnv"
+requires-python = ">=3.10"
+dependencies = [
+    "openenv-core[core]>=0.2.3",
+    "fastapi>=0.135.3",
+    "uvicorn[standard]>=0.43.0",
+    "pydantic>=2.12.5",
+    "httpx>=0.28.1",
+    "openai>=2.30.0",
+    "pytest>=9.0.2",
+    "rich>=14.3.3",
+    "dotenv>=0.9.9",
+]
+
+[project.optional-dependencies]
+dev = ["pytest-cov>=4.0.0"]
+
+[project.scripts]
+server = "lean_migrate.server.app:main"
+
+[tool.setuptools]
+include-package-data = true
+packages = [
+    "lean_migrate",
+    "lean_migrate.server",
+    "lean_migrate.env",
+    "lean_migrate.lean_backend",
+]
+
+[tool.setuptools.package-dir]
+lean_migrate = "."
+"lean_migrate.server" = "server"
+"lean_migrate.env" = "env"
+"lean_migrate.lean_backend" = "lean_backend"
