@@ -119,6 +119,30 @@ def subtotal(order):
     assert reward.breakdown["property"] == 0.01
 
 
+def test_inspect_formats_verified_rust_dependencies(monkeypatch) -> None:
+    import lean_migrate.env.state as state_module
+
+    task = get_task("expression_eval")
+    state = EpisodeState.from_task(task)
+    state.verified_snippets["evalBinOp"] = (
+        "pub fn eval_bin_op(op: Op, a: i64, b: i64) -> Option<i64> { match op { "
+        "Op::Add => Some(a + b), Op::Sub => Some(a - b), Op::Mul => Some(a * b), "
+        "Op::Div => if b == 0 { None } else { Some(a / b) } } }"
+    )
+
+    monkeypatch.setattr(
+        state_module,
+        "_format_rust_snippet",
+        lambda snippet: "FORMATTED_SNIPPET",
+    )
+
+    action = InspectAction(type="inspect", function_name="evalExpr")
+    _, reward, _, _ = state.apply(action)
+
+    assert reward.score == 0.05
+    assert "FORMATTED_SNIPPET" in reward.feedback
+
+
 def test_submit_accepts_sample_checked_code() -> None:
     task = get_task("rbac_auth")
     state = EpisodeState.from_task(task)
