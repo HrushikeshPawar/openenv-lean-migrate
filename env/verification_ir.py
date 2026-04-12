@@ -1,3 +1,16 @@
+"""Verification IR: parse submitted code, run sample cases, generate Lean mirror.
+
+The two-stage pipeline works as follows:
+  1. _parse_provenance() validates syntax and extracts function arity via the
+     language-specific parser (Python AST / TypeScript tree-sitter / Rust cargo).
+  2. run_candidate_tests() executes the submission against sample cases and
+     records a behavior digest (SHA-256 of expected vs. actual outputs).
+  3. _render_lean_mirror() generates a Lean source file in the `Candidate`
+     namespace.  Each sample case becomes a `native_decide` theorem, giving the
+     Lean compiler a closed equality it can check without a full proof.
+  4. The caller (env/state.py) feeds the generated code to the Lean backend.
+"""
+
 from __future__ import annotations
 
 import hashlib
@@ -287,6 +300,9 @@ def _render_lean_definition(task: Task, function_name: str) -> str:
     return textwrap.dedent(function_spec.lean_fragment).strip()
 
 
+_DEF_DECL_PATTERN = re.compile(r"^\s*(def|abbrev|theorem|lemma|noncomputable def)\s+")
+
+
 def _qualify_definition_references(
     definition_text: str, definition_names: list[str], namespace: str
 ) -> str:
@@ -300,11 +316,16 @@ def _qualify_definition_references(
     name_pattern = re.compile(
         r"\b(" + "|".join(re.escape(name) for name in definition_names) + r")\b"
     )
-    qualified_lines = [lines[0]]
-    qualified_lines.extend(
-        name_pattern.sub(lambda match: f"{namespace}.{match.group(1)}", line)
-        for line in lines[1:]
-    )
+    qualified_lines = []
+    for line in lines:
+        # Skip qualification on definition header lines (def/abbrev/theorem/lemma);
+        # qualifying the name after `def` inside a namespace would double-qualify it.
+        if _DEF_DECL_PATTERN.match(line):
+            qualified_lines.append(line)
+        else:
+            qualified_lines.append(
+                name_pattern.sub(lambda match: f"{namespace}.{match.group(1)}", line)
+            )
     return "\n".join(qualified_lines)
 
 

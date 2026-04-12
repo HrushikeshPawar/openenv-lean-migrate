@@ -1,3 +1,11 @@
+"""StdinBackend: local Lean verification via `lean --stdin`.
+
+Requires a prior `cd lean && lake build` so the .olean files for all spec
+modules exist.  _ensure_lake_build() auto-triggers the build on first use
+if the artifacts are absent — useful in Docker where the build runs at image
+build time and this guard is a no-op.
+"""
+
 from __future__ import annotations
 
 import os
@@ -28,18 +36,24 @@ if not Path(LEAN_PATH).exists():
 _LEAN_BUILD_READY = False
 
 
+def _get_spec_modules() -> list[str]:
+    from lean_migrate.env.tasks import _TASKS
+    return list(dict.fromkeys(t.lean_spec_module for t in _TASKS.values()))
+
+
 def _ensure_lake_build() -> None:
     global _LEAN_BUILD_READY
     if _LEAN_BUILD_READY:
         return
 
-    marker = Path(LEAN_PATH) / "AuthSpec.olean"
-    if marker.exists():
+    modules = _get_spec_modules()
+    lean_path = Path(LEAN_PATH)
+    if all((lean_path / f"{m}.olean").exists() for m in modules):
         _LEAN_BUILD_READY = True
         return
 
     process = subprocess.run(
-        [str(LAKE_BIN), "build", "AuthSpec", "PricingSpec", "SagaSpec"],
+        [str(LAKE_BIN), "build"] + modules,
         capture_output=True,
         text=True,
         cwd=str(LEAN_CWD),

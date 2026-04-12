@@ -108,6 +108,165 @@ def isCharged(state):
     return state in {"Captured", "Settled"}
 """.strip(),
     },
+    "path_canonicalizer": {
+        "normalizePath": """
+pub fn normalize_path(path: Vec<String>) -> Vec<String> {
+    let mut acc: Vec<String> = Vec::new();
+    for seg in path {
+        match seg.as_str() {
+            "." => {}
+            ".." => { acc.pop(); }
+            _ => acc.push(seg),
+        }
+    }
+    acc
+}
+""".strip(),
+        "joinPaths": """
+pub fn join_paths(base: Vec<String>, rel: Vec<String>) -> Vec<String> {
+    let mut combined = base;
+    combined.extend(rel);
+    normalize_path(combined)
+}
+""".strip(),
+        "pathDepth": """
+pub fn path_depth(path: Vec<String>) -> usize {
+    path.len()
+}
+""".strip(),
+    },
+    "expression_eval": {
+        "evalBinOp": """
+pub fn eval_bin_op(op: &str, a: i64, b: i64) -> Option<i64> {
+    match op {
+        "Add" => Some(a + b),
+        "Sub" => Some(a - b),
+        "Mul" => Some(a * b),
+        "Div" => if b == 0 { None } else { Some(a / b) },
+        _ => None,
+    }
+}
+""".strip(),
+        "evalExpr": """
+pub fn eval_expr(expr: &serde_json::Value) -> Option<i64> {
+    let tag = expr["tag"].as_str()?;
+    match tag {
+        "Lit" => Some(expr["n"].as_i64()?),
+        "BinOp" => {
+            let op = expr["op"].as_str()?;
+            let lv = eval_expr(&expr["l"])?;
+            let rv = eval_expr(&expr["r"])?;
+            eval_bin_op(op, lv, rv)
+        }
+        _ => None,
+    }
+}
+""".strip(),
+    },
+    "lru_cache": {
+        "lruEvict": """
+pub fn lru_evict(cache: Vec<(u64, u64)>, cap: usize) -> Vec<(u64, u64)> {
+    cache.into_iter().take(cap).collect()
+}
+""".strip(),
+        "lruPut": """
+pub fn lru_put(cache: Vec<(u64, u64)>, cap: usize, key: u64, val: u64) -> Vec<(u64, u64)> {
+    let filtered: Vec<(u64, u64)> = cache.into_iter().filter(|p| p.0 != key).collect();
+    let mut result = vec![(key, val)];
+    result.extend(filtered);
+    result.into_iter().take(cap).collect()
+}
+""".strip(),
+        "lruGet": """
+pub fn lru_get(cache: Vec<(u64, u64)>, key: u64) -> (Option<u64>, Vec<(u64, u64)>) {
+    let found = cache.iter().find(|p| p.0 == key).map(|&(_, v)| v);
+    match found {
+        None => (None, cache),
+        Some(v) => {
+            let new_cache: Vec<(u64, u64)> = std::iter::once((key, v))
+                .chain(cache.into_iter().filter(|p| p.0 != key))
+                .collect();
+            (Some(v), new_cache)
+        }
+    }
+}
+""".strip(),
+    },
+    "shortest_path": {
+        "dijkstra": """
+use std::collections::BinaryHeap;
+use std::cmp::Reverse;
+
+pub fn dijkstra(edges: Vec<(u64, u64, u64)>, n: usize, src: usize) -> Vec<Option<u64>> {
+    let mut dist: Vec<Option<u64>> = vec![None; n];
+    if src >= n {
+        return dist;
+    }
+    dist[src] = Some(0);
+    let mut heap: BinaryHeap<Reverse<(u64, usize)>> = BinaryHeap::new();
+    heap.push(Reverse((0, src)));
+    while let Some(Reverse((d, u))) = heap.pop() {
+        if dist[u].map_or(true, |existing| d > existing) {
+            continue;
+        }
+        for &(fr, to, w) in &edges {
+            let fr = fr as usize;
+            let to = to as usize;
+            if fr == u && to < n {
+                let nd = d + w;
+                if dist[to].map_or(true, |existing| nd < existing) {
+                    dist[to] = Some(nd);
+                    heap.push(Reverse((nd, to)));
+                }
+            }
+        }
+    }
+    dist
+}
+""".strip(),
+        "shortestDist": """
+pub fn shortest_dist(edges: Vec<(u64, u64, u64)>, n: usize, src: usize, dst: usize) -> Option<u64> {
+    dijkstra(edges, n, src).get(dst).copied().flatten()
+}
+""".strip(),
+    },
+    "interval_scheduler": {
+        "mergeIntervals": """
+pub fn merge_intervals(mut intervals: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
+    if intervals.is_empty() {
+        return vec![];
+    }
+    intervals.sort_by_key(|&(s, e)| (s, e));
+    let mut result: Vec<(i64, i64)> = vec![intervals[0]];
+    for &(s, e) in &intervals[1..] {
+        let last = result.last_mut().unwrap();
+        if s <= last.1 {
+            last.1 = last.1.max(e);
+        } else {
+            result.push((s, e));
+        }
+    }
+    result
+}
+""".strip(),
+        "maxSchedule": """
+pub fn max_schedule(mut intervals: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
+    if intervals.is_empty() {
+        return vec![];
+    }
+    intervals.sort_by_key(|&(s, e)| (e, s));
+    let mut result: Vec<(i64, i64)> = Vec::new();
+    let mut last_end: Option<i64> = None;
+    for &(s, e) in &intervals {
+        if last_end.map_or(true, |le| s >= le) {
+            result.push((s, e));
+            last_end = Some(e);
+        }
+    }
+    result
+}
+""".strip(),
+    },
 }
 
 

@@ -1,3 +1,13 @@
+"""KiminaBackend: remote Lean verification via the Kimina HTTP service.
+
+Sends generated Lean code to a running Kimina server (default localhost:12332).
+Select this backend with the environment variable LEAN_BACKEND=kimina.
+Falls back gracefully with a clear error message when the server is unreachable.
+
+get_backend() is the factory used by EpisodeState and inference.py to pick
+the active backend from LEAN_BACKEND (stdin | kimina | aeneas).
+"""
+
 from __future__ import annotations
 
 import os
@@ -100,6 +110,8 @@ def get_backend() -> LeanBackend:
     backend_name = os.environ.get("LEAN_BACKEND", "stdin").lower()
     if backend_name == "kimina":
         return KiminaBackend()
+    if backend_name == "aeneas":
+        from .aeneas_backend import AeneasBackend
+        return AeneasBackend()
     from .stdin_backend import StdinBackend
-
     return StdinBackend()

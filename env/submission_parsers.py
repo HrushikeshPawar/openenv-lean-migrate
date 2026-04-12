@@ -6,8 +6,18 @@ import re
 from dataclasses import dataclass
 from typing import Protocol
 
+
+def _camel_to_snake(name: str) -> str:
+    return re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower()
+
 from tree_sitter import Language, Node, Parser
 from tree_sitter_typescript import language_tsx, language_typescript
+
+try:
+    from tree_sitter_rust import language as _language_rust_fn
+    _RUST_LANGUAGE: Language | None = Language(_language_rust_fn())
+except Exception:
+    _RUST_LANGUAGE = None
 
 from .tasks import FunctionSpec, Task
 
@@ -263,6 +273,16 @@ _PARSERS: dict[str, SubmissionParser] = {
     "tsx": _TSX_PARSER,
 }
 
+if _RUST_LANGUAGE is not None:
+    _PARSERS["rust"] = TreeSitterFunctionParser(
+        parser_name="tree-sitter.rust",
+        language=_RUST_LANGUAGE,
+        function_node_types=("function_item",),
+        name_field="name",
+        parameters_field="parameters",
+        body_field="body",
+    )
+
 
 def build_submission_provenance(
     task: Task, function_spec: FunctionSpec, submission_code: str
@@ -279,6 +299,23 @@ def build_submission_provenance(
             source_digest=_sha256_text(submission_code.strip()),
             parse_error=f"Unsupported target language '{task.target_language}'.",
         )
+
+    if task.target_language == "rust":
+        candidate_names = []
+        snake_name = _camel_to_snake(function_spec.name)
+        if snake_name not in candidate_names:
+            candidate_names.append(snake_name)
+        if function_spec.name not in candidate_names:
+            candidate_names.append(function_spec.name)
+
+        last_result: CodeProvenanceIR | None = None
+        for fn_name in candidate_names:
+            provenance = parser.parse(fn_name, submission_code)
+            last_result = provenance
+            if provenance.parse_ok:
+                return provenance
+        assert last_result is not None
+        return last_result
 
     return parser.parse(function_spec.name, submission_code)
 
