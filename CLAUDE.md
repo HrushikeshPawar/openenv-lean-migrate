@@ -17,10 +17,15 @@ uv run pytest -q
 # Run a single test file
 uv run pytest tests/test_env_grader.py -q
 
-# Run deterministic baseline (scores clamp to 0.990 on all tasks)
+# Run deterministic baseline (defaults to the original 3-task baseline)
 uv run python baseline/run_baseline.py
 
-# Run full step-by-step replay of all three tasks
+# Run deterministic baseline across all 8 tasks
+uv run python baseline/run_baseline.py --tasks \
+  rbac_auth pricing_engine payment_saga \
+  path_canonicalizer expression_eval lru_cache shortest_path interval_scheduler
+
+# Run full step-by-step replay of all eight tasks
 uv run python scripts/play_all_tasks.py
 
 # Run inference script (requires env vars)
@@ -29,16 +34,25 @@ MODEL_NAME=Qwen/Qwen2.5-72B-Instruct \
 HF_TOKEN=... \
 TASK_ID=rbac_auth \
 uv run python inference.py
+```
 
+When `TASK_ID` is unset, `inference.py` runs all 8 tasks sequentially.
+
+```bash
 # Export Lean business-logic mirror for a function
 uv run python scripts/export_lean_business_logic.py \
   --task-id pricing_engine \
   --function-name finalPrice \
   --source-file tasks/pricing/source.js
 
+```
+
+```bash
 # Build and run Docker image
 uv run openenv build
 docker run --rm -p 8000:8000 openenv-lean_migrate:latest
+```
+The Docker image includes Lean 4, the Python environment, `nodejs` + `tsx` for TypeScript tests, and the Rust toolchain for Rust tasks.
 
 # Pre-submission validation
 ./scripts/validate-submission.sh <hf-space-url>
@@ -55,25 +69,31 @@ uv run pytest tests/test_env_grader.py -q
 
 LeanMigrate is an OpenEnv environment where an AI agent migrates real business-logic functions from one language to another and gets those migrations formally verified against Lean 4 specifications.
 
-### Three Tasks
+### Eight Tasks
 
-| Task             | Migration                        | Difficulty        |
-| ---------------- | -------------------------------- | ----------------- |
-| `rbac_auth`      | Python → TypeScript              | Easy (15 steps)   |
-| `pricing_engine` | JavaScript → Python              | Medium (25 steps) |
-| `payment_saga`   | JavaScript → Python + Lean proof | Hard (40 steps)   |
+| Task                  | Migration                    | Difficulty        | Functions | Proof? |
+| --------------------- | ---------------------------- | ----------------- | --------- | ------ |
+| `rbac_auth`           | Python → TypeScript          | Easy (15 steps)   | 3         | No     |
+| `pricing_engine`      | JavaScript → Python          | Medium (25 steps) | 5         | No     |
+| `path_canonicalizer`  | C → Rust                     | Medium (25 steps) | 4         | Yes    |
+| `expression_eval`     | C → Rust                     | Medium (25 steps) | 3         | Yes    |
+| `payment_saga`        | JavaScript → Python          | Hard (40 steps)   | 4         | Yes    |
+| `lru_cache`           | C++ → Rust                   | Hard (40 steps)   | 4         | Yes    |
+| `shortest_path`       | C++ → Rust                   | Hard (40 steps)   | 3         | Yes    |
+| `interval_scheduler`  | C++ → Rust                   | Hard (40 steps)   | 3         | Yes    |
 
-Tasks are defined in `env/tasks.py` as frozen `Task` dataclasses, each containing `FunctionSpec` objects with source fragments, Lean fragments, and dependency information.
+Tasks are defined in `env/tasks.py` as frozen `Task` dataclasses, each containing `FunctionSpec` objects with source fragments, Lean fragments, dependency information, and Rust dispatch/proof flags.
 
 ### Verification Pipeline (the critical path)
 
 When an agent submits code, it goes through a two-stage pipeline:
 
-1. **Verification IR** (`env/verification_ir.py`): Parses the submitted code (Python AST or TypeScript tree-sitter), runs sample cases against an oracle, computes a behavior digest, and generates a Lean mirror file (`namespace Candidate`) that embeds the canonical Lean definitions plus `native_decide`-powered sample checks.
+1. **Verification IR** (`env/verification_ir.py`): Parses the submitted code (Python AST, TypeScript tree-sitter, or Rust cargo harness), runs sample cases against an oracle, computes a behavior digest, and generates a Lean mirror file (`namespace Candidate`) that embeds the canonical Lean definitions plus `native_decide`-powered sample checks.
 
 2. **Lean Backend** (`lean_backend/`): The generated Lean code is fed to a backend that compiles it against the formal spec:
    - `StdinBackend` (default): Invokes the local `lean --stdin` binary, requires `cd lean && lake build` first.
    - `KiminaBackend`: HTTP backend at `KIMINA_URL` (default `http://localhost:12332`). Select with `LEAN_BACKEND=kimina`.
+    - `AeneasBackend`: Experimental backend that uses Aeneas to extract Lean proofs from Rust code. Select with `LEAN_BACKEND=aeneas`; it is optional and not part of the default grading path.
 
 Backend selection: `lean_backend/kimina_backend.py:get_backend()` reads the `LEAN_BACKEND` env var.
 
@@ -110,7 +130,7 @@ SubmitAction.target_code
 
 ### Lean Specifications
 
-Located in `lean/`: `AuthSpec.lean`, `PricingSpec.lean`, `SagaSpec.lean`. These define the types (roles, orders, saga states) and the formal theorems. The `payment_saga` hard task requires proving `no_double_charge`, which is the only action type that uses `backend.verify_proof()`.
+Located in `lean/`: `AuthSpec.lean`, `PricingSpec.lean`, `SagaSpec.lean`, `PathSpec.lean`, `ExprSpec.lean`, `LruSpec.lean`, `ShortestPathSpec.lean`, and `IntervalSpec.lean`. These define the types and formal theorems for all eight tasks. Proof tasks use `backend.verify_proof()`; `payment_saga` proves `no_double_charge`, while the Rust proof tasks prove their task-specific theorems.
 
 ### Oracle vs. Submitted Code
 
@@ -130,7 +150,7 @@ The Python package namespace is `lean_migrate.*` (configured in `pyproject.toml`
 | Variable                              | Purpose                           | Default                  |
 | ------------------------------------- | --------------------------------- | ------------------------ |
 | `TASK_ID`                             | Which task to run                 | `rbac_auth`              |
-| `LEAN_BACKEND`                        | `stdin` or `kimina`               | `stdin`                  |
+| `LEAN_BACKEND`                        | `stdin`, `kimina`, or `aeneas`    | `stdin`                  |
 | `KIMINA_URL`                          | Kimina server URL                 | `http://localhost:12332` |
 | `LEAN_BIN` / `LEAN_CWD` / `LEAN_PATH` | Lean binary paths                 | elan defaults            |
 | `API_BASE_URL`                        | LLM API endpoint for inference.py | HF router                |

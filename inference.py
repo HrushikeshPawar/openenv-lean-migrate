@@ -18,7 +18,6 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from lean_migrate.env.grader import clamp_open_unit, oracle_result
 from lean_migrate.env.models import (
     AnalyzeDepsAction,
     InspectAction,
@@ -27,18 +26,14 @@ from lean_migrate.env.models import (
     RunTestsAction,
     SubmitAction,
 )
-from lean_migrate.env.tasks import FunctionSpec, Task, get_task, list_tasks
+from lean_migrate.env.tasks import Task, get_task, list_tasks
 from lean_migrate.server.lean_migrate_environment import LeanMigrateEnvironment
 
 load_dotenv()  # Load environment variables from .env file
 
-API_BASE_URL = os.getenv(
-    "API_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai/"
-)
+API_BASE_URL = os.getenv("API_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai/")
 MODEL_NAME = os.getenv("MODEL_NAME", "gemini-3.1-flash-lite-preview")
-# Prefer the documented Hugging Face token, but keep the Gemini env var as a
-# fallback for older local setups.
-# API_KEY = os.getenv("HF_TOKEN")
+# HF_TOKEN is the required credential for inference via the HuggingFace router.
 API_KEY = os.getenv("HF_TOKEN") or os.getenv("GEMINI_API_KEY")
 TASK_ID = os.getenv("TASK_ID")
 MAX_STEPS = int(os.getenv("MAX_STEPS", "50"))
@@ -49,23 +44,31 @@ def log_start(task: str, env: str, model: str) -> None:
     print(f"[START] task={task} env={env} model={model}", flush=True)
 
 
+def _clamp01(value: float) -> float:
+    """Clamp a reward/score to [0.0, 1.0] for stdout log compliance."""
+    return max(0.0, min(1.0, value))
+
+
 def log_step(
     step: int, action: dict, reward: float, done: bool, feedback: Optional[str]
 ) -> None:
-    action_str = json.dumps(action)
-    feedback_value = " ".join(feedback.split()) if feedback else "null"
+    # Strip large code blobs so the action fits on one line
+    _OMIT = {"candidate_code", "target_code", "lean_proof"}
+    compact = {k: v for k, v in action.items() if k not in _OMIT}
+    action_str = json.dumps(compact)
+    # Hackathon spec: field is named `error`, value is single-line or null
+    error_value = " ".join(feedback.split()) if feedback else "null"
     print(
-        f"[STEP] step={step} action={action_str} reward={clamp_open_unit(reward):.2f} done={str(done).lower()} feedback={feedback_value}",
+        f"[STEP] step={step} action={action_str} reward={_clamp01(reward):.2f} done={str(done).lower()} error={error_value}",
         flush=True,
     )
 
 
 def log_end(success: bool, steps: int, score: float, rewards: list[float]) -> None:
-    rewards_value = ",".join(
-        f"{clamp_open_unit(reward):.2f}" for reward in rewards
-    )
+    # Hackathon spec: score uses 3 decimal places; rewards list uses 2.
+    rewards_value = ",".join(f"{_clamp01(r):.2f}" for r in rewards)
     print(
-        f"[END] success={str(success).lower()} steps={steps} score={clamp_open_unit(score):.2f} rewards={rewards_value}",
+        f"[END] success={str(success).lower()} steps={steps} score={_clamp01(score):.3f} rewards={rewards_value}",
         flush=True,
     )
 
@@ -90,18 +93,6 @@ class ActionRequest(BaseModel):
     )
 
 
-def _get_simple_sample(task: Task, fn: FunctionSpec) -> str:
-    cases = task.sample_inputs.get(fn.name, [])
-    if not cases or fn.is_proof_required:
-        return ""
-    case = cases[0]
-    expected = oracle_result(task.task_id, fn.name, case.args)
-    args_repr = ", ".join(repr(a) for a in case.args)
-    if len(args_repr) > 300:
-        args_repr = args_repr[:297] + "..."
-    return f"Sample: ({args_repr}) → {expected!r}"
-
-
 def _get_language_notes(task: Task) -> str:
     if task.target_language == "typescript":
         return textwrap.dedent("""
@@ -113,6 +104,15 @@ def _get_language_notes(task: Task) -> str:
             - Return type annotations and `export` are allowed; tree-sitter handles them safely.
             - Keep the submission focused on the current function — verified dependencies are auto-injected.
         """).strip()
+    if task.target_language == "rust":
+        return textwrap.dedent("""
+            ## Rust notes
+            - Use serde_json and serde (already in Cargo.toml).
+            - Write only the current function. Dependencies are injected as separate pub fn definitions.
+            - Return types serializable to serde_json::Value (Vec, Option, tuples all work).
+            - run_tests compiles via cargo. If run_tests returns "cargo not found", cargo is
+              unavailable — submit your implementation directly without run_tests.
+        """).strip()
     return ""
 
 
@@ -120,8 +120,12 @@ def _get_proof_notes(task: Task) -> str:
     if any(fn.is_proof_required for fn in task.functions):
         return textwrap.dedent("""
             ## Proof task notes
-            - Never use `sorry` — the verifier rejects it immediately without Lean compilation.
-            - Call `inspect` on the proof function first to read the exact theorem statement.
+            - NEVER use `sorry` — the verifier rejects it IMMEDIATELY, gives -0.05 reward,
+              and does not compile Lean at all. `sorry` has zero partial credit.
+            - If you cannot write the full proof yet, DO NOT submit. Call `inspect` on the
+              proof function to read the exact theorem and full Lean spec, then reason step by step.
+            - Useful first-try tactics: `by decide`, `by native_decide`, `by simp [...]`,
+              `by omega`, `by rfl`, `by constructor <;> simp`.
             - Use qualified ADT constructors from the spec (e.g. `SagaEvent.Reserve`,
               `SagaState.Settled`), not raw strings like `"Reserve"` or `"Settled"`.
         """).strip()
@@ -132,13 +136,11 @@ def _get_system_prompt(task_id: str) -> str:
     task = get_task(task_id)
     fn_sections = []
     for fn in task.functions:
-        sample = _get_simple_sample(task, fn)
+        proof_tag = "  [PROOF REQUIRED — submit with lean_proof field]" if fn.is_proof_required else ""
         fn_sections.append(
-            f"### {fn.name}\n"
+            f"### {fn.name}{proof_tag}\n"
             f"Description: {fn.description}\n"
             f"Depends on: {fn.depends_on or ['(none)']}\n"
-            f"Source ({task.source_language}):\n```\n{fn.source_fragment}\n```\n"
-            + (f"{sample}\n" if sample else "")
         )
 
     language_notes = _get_language_notes(task)
@@ -151,19 +153,27 @@ def _get_system_prompt(task_id: str) -> str:
         Task: {task.display_name}
 
         ## Recommended workflow
-        1. For each function in dependency order: implement → `run_tests` until all cases pass → `submit`.
-        2. Dependencies are submitted and verified before their dependents (the system enforces this).
-        3. When you `submit`, the system automatically uses the last `candidate_code` you provided
-           via `run_tests` — you do NOT re-send the code.
-        4. Dependency code is injected automatically when running tests or submitting — write only
-           the current function's implementation, not its dependencies.
+        1. Call analyze_deps on any function to see the dependency graph and migration order.
+        2. Call inspect on each function to read its source code and Lean spec before implementing.
+        3. Call run_tests with your implementation and iterate until all cases pass.
+        4. Call submit when tests pass — the system uses the last run_tests code automatically.
+        5. Write only the current function; verified dependencies are injected automatically.
+
+        Example sequence for a 2-function task where B depends on A:
+          analyze_deps(B) → see order: A first, then B
+          inspect(A) → read source + Lean spec
+          run_tests(A, <code>) → iterate until passing
+          submit(A)
+          inspect(B) → read source + Lean spec
+          run_tests(B, <code>) → iterate until passing
+          submit(B)
 
         ## Available actions (return ONLY a JSON object)
-        - inspect: get description + source + Lean spec for a function
+        - inspect: get source code + Lean spec for a function
           {{"type": "inspect", "function_name": "foo"}}
-        - analyze_deps: get dependency graph and migration order for a function
+        - analyze_deps: get dependency graph and migration order
           {{"type": "analyze_deps", "function_name": "foo"}}
-        - run_tests: test your implementation (write only this function, not its dependencies)
+        - run_tests: test your implementation (write only this function)
           {{"type": "run_tests", "function_name": "foo", "candidate_code": "def foo(): ..."}}
         - submit: submit for Lean verification using the last tested code (no code field needed)
           {{"type": "submit", "function_name": "foo"}}
@@ -184,32 +194,61 @@ def _model_action(
     history: list[dict],
 ) -> dict[str, Any]:
     task = get_task(task_id)
+    # Trim history to type+fn only — full action dicts include candidate_code which is huge
     history_str = "".join(
-        f"Step {h['step']}: Action={h['action']}, Reward={h['reward']:.2f}, Feedback={h['feedback']}\n"
-        for h in history[-5:]
+        f"Step {h['step']}: type={h['action'].get('type')} fn={h['action'].get('function_name')} "
+        f"reward={h['reward']:.2f} feedback={h['feedback']}\n"
+        for h in history[-6:]
     )
 
-    fn_context = ""
-    if observation.remaining:
-        fn = task.get_function(observation.remaining[0])
-        if fn:
-            fn_context = (
-                f"\nCurrent target: {fn.name}\n"
-                f"Description: {fn.description}\n"
-                f"Source:\n```\n{fn.source_fragment}\n```\n"
+    # Dynamic escalation: sorry pattern
+    recent_sorry = [
+        h for h in history[-8:]
+        if "sorry" in (h.get("feedback") or "").lower() and h.get("reward", 0) < 0
+    ]
+    sorry_warning = ""
+    if len(recent_sorry) >= 2:
+        sorry_warning = (
+            f"\n⚠ WARNING: You have submitted `sorry` {len(recent_sorry)} times recently. "
+            "The verifier ALWAYS rejects sorry (-0.05 each time, no exceptions). "
+            "You MUST write a complete proof without sorry. "
+            "Try: `by decide`, `by native_decide`, `by simp [...]`, `by omega`.\n"
+        )
+
+    # Dynamic escalation: Rust cargo not available
+    runtime_warning = ""
+    if task.target_language == "rust":
+        recent_runtime_errors = sum(
+            1 for h in history[-4:]
+            if any(k in (h.get("feedback") or "").lower()
+                   for k in ("cargo not found", "cannot find a runtime", "install cargo"))
+        )
+        if recent_runtime_errors >= 2:
+            runtime_warning = (
+                "\n⚠ WARNING: cargo is unavailable in this environment. "
+                "Do NOT use run_tests — submit your implementation directly.\n"
             )
+
+    # Last observation verbatim (capped to avoid token explosion)
+    last_obs_section = ""
+    if observation.last_action_feedback:
+        truncated = observation.last_action_feedback[:600]
+        last_obs_section = f"\nLast observation:\n{truncated}\n"
+
+    current_step = len(history) + 1
 
     prompt = textwrap.dedent(
         f"""
         Current State:
+        - Step: {current_step} / {task.max_steps}
         - Progress: {observation.progress:.2f}
         - Verified: {", ".join(observation.verified) if observation.verified else "None"}
         - Remaining: {", ".join(observation.remaining)}
         - Failing: {json.dumps(observation.failing)}
-        {fn_context}
+        {last_obs_section}
         Recent History:
         {history_str or "None"}
-
+        {sorry_warning}{runtime_warning}
         Decide the next action. Return ONLY the JSON.
         """
     ).strip()
@@ -286,8 +325,13 @@ async def _run_task(client: OpenAI, task_id: str) -> None:
             fn_name = action_dict.get("function_name", "")
             if action_dict.get("type") == "run_tests":
                 code_cache[fn_name] = action_dict.get("candidate_code", "")
-            elif action_dict.get("type") == "submit" and fn_name in code_cache:
-                action_dict["target_code"] = code_cache[fn_name]
+            elif action_dict.get("type") == "submit":
+                if fn_name in code_cache:
+                    action_dict["target_code"] = code_cache[fn_name]
+                elif action_dict.get("candidate_code"):
+                    # Agent skipped run_tests and attached code directly on submit
+                    action_dict["target_code"] = action_dict["candidate_code"]
+                    code_cache[fn_name] = action_dict["candidate_code"]
 
             action = _parse_action(action_dict)
 
@@ -337,7 +381,7 @@ async def _run_task(client: OpenAI, task_id: str) -> None:
 async def main() -> None:
     if not API_KEY:
         raise RuntimeError(
-            "Set HF_TOKEN (or GEMINI_API_KEY) before running inference.py"
+            "Set HF_TOKEN before running inference.py"
         )
 
     client = OpenAI(base_url=API_BASE_URL, api_key=API_KEY)
