@@ -1,7 +1,27 @@
+"""Episode state machine and action dispatch.
+
+EpisodeState is the core of the environment.  One instance lives per episode.
+apply() is the central dispatch that handles the four action types:
+  - inspect      → surface source + Lean spec, small shaping reward
+  - analyze_deps → surface dependency graph, small shaping reward
+  - run_tests    → execute candidate_code, score against oracle
+  - submit       → build verification IR, run Lean backend, update verified set
+
+Verified functions are stored in self.verified (set) and their code snippets
+in self.verified_snippets (dict).  Dependencies are injected automatically
+via _bundle_with_deps() before testing or submission.
+"""
+
 from __future__ import annotations
 
+import functools
+import re
+import shutil
+import subprocess
+import tempfile
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from openenv.core.env_server.types import State
 
@@ -21,8 +41,9 @@ from .models import (
     RunTestsAction,
     SubmitAction,
 )
+from .submission_parsers import _camel_to_snake
 from .target_snippets import dependency_closure
-from .tasks import Task
+from .tasks import FunctionSpec, Task
 from .verification_ir import build_verification_ir
 from ..lean_backend.interface import LeanBackend
 from ..lean_backend.kimina_backend import get_backend
@@ -31,6 +52,70 @@ from ..lean_backend.kimina_backend import get_backend
 INSPECT_REWARD = 0.05
 ANALYZE_DEPS_REWARD = 0.05
 RUN_TESTS_SUCCESS_REWARD = 0.10
+
+
+@functools.lru_cache(maxsize=128)
+def _format_rust_snippet(snippet: str) -> str:
+    rustfmt = shutil.which("rustfmt")
+    if rustfmt is None or not snippet.strip():
+        return snippet
+
+    # # Rust enums used as simple tags in the verified dependency bundle should
+    # # be Copy so downstream submissions can pass them by value without fighting
+    # # move semantics.
+    # if "pub enum Op" in snippet and "derive(Copy, Clone)" not in snippet:
+    #     snippet = snippet.replace(
+    #         "pub enum Op",
+    #         "#[derive(Copy, Clone)]\npub enum Op",
+    #         1,
+    #     )
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        snippet_path = Path(temp_dir) / "snippet.rs"
+        snippet_path.write_text(snippet.rstrip() + "\n")
+        try:
+            completed = subprocess.run(
+                [rustfmt, "--edition", "2021", str(snippet_path)],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+        except Exception:
+            return snippet
+
+        if completed.returncode != 0:
+            return snippet
+
+        try:
+            formatted = snippet_path.read_text().strip()
+        except OSError:
+            return snippet
+
+        return formatted or snippet
+
+
+def _format_verified_dependency_code(language: str, code: str) -> str:
+    if language == "rust":
+        return _format_rust_snippet(code)
+    return code
+
+
+def _extract_source_symbol(source_fragment: str) -> str | None:
+    for raw_line in source_fragment.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("//") or line.startswith("/*") or line.startswith("*"):
+            continue
+
+        for pattern in (
+            r"^(?:pub\s+)?(?:unsafe\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(",
+            r"^(?:def|function)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(",
+            r"^(?:[A-Za-z_][A-Za-z0-9_:\<\>\*&\s]*?)\b([A-Za-z_][A-Za-z0-9_]*)\s*\(",
+        ):
+            match = re.match(pattern, line)
+            if match is not None:
+                return match.group(1)
+
+    return None
 
 
 @dataclass
@@ -49,6 +134,7 @@ class EpisodeState:
     last_reward_details: LeanMigrateReward | None = None
     cumulative_score: float = 0.0
     verified_snippets: dict[str, str] = field(default_factory=dict)
+    consecutive_failures: dict[str, int] = field(default_factory=dict)
 
     @classmethod
     def from_task(
@@ -136,10 +222,10 @@ class EpisodeState:
             )
         else:
             reward_value, feedback, proof_compiled, breakdown = (
-                clamp_open_unit(0.0),
+                -0.05,
                 "Unknown action type.",
                 None,
-                build_breakdown(clamp_open_unit(0.0)),
+                build_breakdown(0.0),
             )
 
         self.last_feedback = feedback
@@ -147,10 +233,10 @@ class EpisodeState:
         self.cumulative_score = clamp_open_unit(self.progress)
         done = self.progress >= 1.0 or self.step_count >= self.task.max_steps
 
-        function_name = getattr(action, "function_name", "")
-        lean_error = (
-            self.failing.get(function_name) if function_name in self.failing else None
-        )
+        raw_fn_name = getattr(action, "function_name", "")
+        fn_spec_for_error = self._resolve_function(raw_fn_name)
+        canonical_fn_name = fn_spec_for_error.name if fn_spec_for_error else raw_fn_name
+        lean_error = self.failing.get(canonical_fn_name)
 
         reward = LeanMigrateReward(
             score=reward_value,
@@ -180,6 +266,48 @@ class EpisodeState:
             },
         )
 
+    def _record_failure(self, fn_name: str, feedback: str, reward: float) -> tuple[str, float]:
+        """Increment consecutive failure count; escalate feedback and penalty after thresholds."""
+        n = self.consecutive_failures.get(fn_name, 0) + 1
+        self.consecutive_failures[fn_name] = n
+        if n >= 5:
+            extra = (
+                f"\n\n⚠ REPEATED FAILURE ({n}x on '{fn_name}'): "
+                "Your last several attempts produced the same error. "
+                "You MUST try a fundamentally different approach: "
+                "use 'inspect' to re-read the spec, reconsider the function signature, "
+                "or implement the logic differently."
+            )
+            reward = min(reward - 0.05, -0.1)
+        elif n >= 3:
+            extra = (
+                f"\n\nHint: '{fn_name}' has failed {n} times in a row. "
+                "Consider using 'inspect' to re-read the spec and trying a different approach."
+            )
+        else:
+            extra = ""
+        return feedback + extra, reward
+
+    def _record_success(self, fn_name: str) -> None:
+        """Reset consecutive failure count on any success."""
+        self.consecutive_failures.pop(fn_name, None)
+
+    def _resolve_function(self, name: str) -> FunctionSpec | None:
+        """Exact match first; fall back to snake_case normalisation for Rust tasks.
+
+        Agents working on Rust targets naturally use snake_case (e.g.
+        ``merge_intervals``) while the spec stores camelCase (``mergeIntervals``).
+        This normalises the lookup so both forms resolve to the same spec.
+        The canonical spec.name is always used for downstream state keys.
+        """
+        spec = self.task.get_function(name)
+        if spec is not None:
+            return spec
+        for fn in self.task.functions:
+            if _camel_to_snake(fn.name) == name:
+                return fn
+        return None
+
     def _bundle_with_deps(self, function_name: str, snippet: str) -> str:
         """Prepend verified dependency snippets to the given code snippet."""
         parts = [
@@ -193,35 +321,100 @@ class EpisodeState:
     def _handle_inspect(
         self, action: InspectAction
     ) -> tuple[float, str, bool | None, dict[str, float]]:
-        function_spec = self.task.get_function(action.function_name)
+        function_spec = self._resolve_function(action.function_name)
         if function_spec is None:
+            valid = [fn.name for fn in self.task.functions]
             return (
-                clamp_open_unit(0.0),
-                f"Function '{action.function_name}' not found in this task.",
+                -0.05,
+                f"Function '{action.function_name}' not found. Valid names: {valid}",
                 None,
-                build_breakdown(clamp_open_unit(0.0)),
+                build_breakdown(0.0),
             )
 
-        feedback = (
-            f"Function: {function_spec.name}\n"
+        lang = self.task.source_language
+        target_lang = self.task.target_language
+
+        parts: list[str] = []
+
+        parts.append(
+            f"<FUNCTION_INFO>\n"
+            f"Name: {function_spec.name}\n"
+            f"Source symbol: {_extract_source_symbol(function_spec.source_fragment) or '(unavailable)'}\n"
             f"Description: {function_spec.description}\n"
             f"Depends on: {function_spec.depends_on or ['(none)']}\n"
-            f"Proof required: {function_spec.is_proof_required}\n\n"
-            f"Source ({self.task.source_language}):\n{function_spec.source_fragment}\n\n"
-            f"Lean spec:\n{function_spec.lean_fragment}\n"
+            f"Proof required: {function_spec.is_proof_required}\n"
+            f"</FUNCTION_INFO>"
         )
+
+        parts.append(
+            f"<SOURCE language=\"{lang}\">\n"
+            f"{function_spec.source_fragment}\n"
+            f"</SOURCE>"
+        )
+
+        parts.append(
+            f"<LEAN_SPEC>\n"
+            f"{function_spec.lean_fragment}\n"
+            f"</LEAN_SPEC>"
+        )
+
+        # Show verified dependency snippets so the agent knows exactly what code
+        # is auto-prepended to its submission. Without this, agents redefine symbols
+        # already present in the bundle, causing duplicate-definition compile errors
+        # (especially fatal in Rust which forbids duplicate definitions).
+        dep_closure = dependency_closure(self.task, function_spec.name)
+        verified_deps = [
+            (dep, self.verified_snippets[dep])
+            for dep in dep_closure
+            if dep in self.verified_snippets
+        ]
+        if verified_deps:
+            dep_blocks: list[str] = [
+                "The following dependency code is automatically prepended to your "
+                "submission. Do NOT redefine these symbols.\n"
+            ]
+            for dep_name, dep_code in verified_deps:
+                formatted_dep_code = _format_verified_dependency_code(target_lang, dep_code)
+                dep_blocks.append(
+                    f"{dep_name} (verified):\n"
+                    f"```{target_lang}\n{formatted_dep_code}\n```"
+                )
+            parts.append(
+                "<VERIFIED_DEPS>\n"
+                + "\n\n".join(dep_blocks)
+                + "\n</VERIFIED_DEPS>"
+            )
+
+        # For proof tasks, append the full Lean spec file so the agent can see
+        # all available public theorems (avoids hallucinating theorem names).
+        if function_spec.is_proof_required and self.task.lean_spec_module:
+            spec_path = (
+                Path(__file__).parent.parent
+                / "lean"
+                / f"{self.task.lean_spec_module}.lean"
+            )
+            if spec_path.exists():
+                lean_content = spec_path.read_text()
+                parts.append(
+                    f"<FULL_LEAN_SPEC file=\"{self.task.lean_spec_module}.lean\">\n"
+                    f"```lean\n{lean_content}\n```\n"
+                    f"</FULL_LEAN_SPEC>"
+                )
+
+        feedback = "\n\n".join(parts)
         return INSPECT_REWARD, feedback, None, build_breakdown(INSPECT_REWARD)
 
     def _handle_analyze_deps(
         self, action: AnalyzeDepsAction
     ) -> tuple[float, str, bool | None, dict[str, float]]:
-        function_spec = self.task.get_function(action.function_name)
+        function_spec = self._resolve_function(action.function_name)
         if function_spec is None:
+            valid = [fn.name for fn in self.task.functions]
             return (
-                clamp_open_unit(0.0),
-                f"Function '{action.function_name}' not found.",
+                -0.05,
+                f"Function '{action.function_name}' not found. Valid names: {valid}",
                 None,
-                build_breakdown(clamp_open_unit(0.0)),
+                build_breakdown(0.0),
             )
 
         dependencies = function_spec.depends_on
@@ -241,9 +434,9 @@ class EpisodeState:
         feedback = (
             f"Dependencies for '{action.function_name}':\n"
             + "\n".join(dependency_lines)
-            + f"\n\nDependency graph:\n"
+            + "\n\nDependency graph:\n"
             + "\n".join(graph_lines)
-            + f"\n\nMigration plan:\n"
+            + "\n\nMigration plan:\n"
             + "\n".join(plan_lines)
         )
         return ANALYZE_DEPS_REWARD, feedback, None, build_breakdown(
@@ -253,25 +446,37 @@ class EpisodeState:
     def _handle_run_tests(
         self, action: RunTestsAction
     ) -> tuple[float, str, bool | None, dict[str, float]]:
-        function_spec = self.task.get_function(action.function_name)
+        function_spec = self._resolve_function(action.function_name)
         if function_spec is None:
+            valid = [fn.name for fn in self.task.functions]
             return (
-                clamp_open_unit(0.0),
-                f"Function '{action.function_name}' not found.",
+                -0.05,
+                f"Function '{action.function_name}' not found. Valid names: {valid}",
                 None,
-                build_breakdown(clamp_open_unit(0.0)),
+                build_breakdown(0.0),
             )
 
-        bundled_code = self._bundle_with_deps(action.function_name, action.candidate_code)
+        bundled_code = self._bundle_with_deps(function_spec.name, action.candidate_code)
         result = run_candidate_tests(self.task, function_spec, bundled_code)
         feedback = result.feedback
         self.last_tests_passed = result.tests_passed
         self.last_tests_total = result.tests_total
-        reward_value = (
-            RUN_TESTS_SUCCESS_REWARD
-            if result.passed
-            else -0.01 * max(1, result.tests_total - result.tests_passed)
-        )
+        if result.passed:
+            self._record_success(function_spec.name)
+            reward_value = RUN_TESTS_SUCCESS_REWARD
+        else:
+            # Detect Rust duplicate-definition errors caused by agents re-declaring
+            # symbols that are already injected from verified dependency snippets.
+            dep_closure = dependency_closure(self.task, function_spec.name)
+            has_verified_deps = any(dep in self.verified_snippets for dep in dep_closure)
+            if has_verified_deps and "E0428" in result.stderr:
+                feedback += (
+                    "\nNote: verified dependency code is automatically prepended to your "
+                    "submission. Do not redefine types or functions from already-verified "
+                    "dependencies. Use 'inspect' to see exactly what code will be injected."
+                )
+            reward_value = -0.01 * max(1, result.tests_total - result.tests_passed)
+            feedback, reward_value = self._record_failure(function_spec.name, feedback, reward_value)
         breakdown = build_breakdown(
             0.0,
             property_score=result.tests_passed / result.tests_total
@@ -283,11 +488,12 @@ class EpisodeState:
     def _handle_submit(
         self, action: SubmitAction
     ) -> tuple[float, str, bool | None, dict[str, float]]:
-        function_spec = self.task.get_function(action.function_name)
+        function_spec = self._resolve_function(action.function_name)
         if function_spec is None:
+            valid = [fn.name for fn in self.task.functions]
             return (
                 -0.05,
-                f"Function '{action.function_name}' not found. No score awarded.",
+                f"Function '{action.function_name}' not found. Valid names: {valid}",
                 None,
                 build_breakdown(0.0),
             )
@@ -316,7 +522,7 @@ class EpisodeState:
                     build_breakdown(0.0),
                 )
 
-            bundled_target = self._bundle_with_deps(action.function_name, target_code)
+            bundled_target = self._bundle_with_deps(function_spec.name, target_code)
             ir_result = build_verification_ir(self.task, function_spec, bundled_target)
             if not ir_result.ready or ir_result.lean_code is None:
                 if ir_result.run_result is not None:
@@ -362,12 +568,12 @@ class EpisodeState:
         else:
             result = self.backend.verify(
                 spec_module=self.task.lean_spec_module,
-                function_name=action.function_name,
+                function_name=function_spec.name,
                 code=ir_result.lean_code
                 if ir_result is not None
                 else action.target_code,
                 symbol_name=(
-                    f"Candidate.{action.function_name}"
+                    f"Candidate.{function_spec.name}"
                     if ir_result is not None and ir_result.lean_code is not None
                     else None
                 ),
@@ -388,10 +594,13 @@ class EpisodeState:
             )
 
         if result.passed:
-            self.verified.add(action.function_name)
-            self.failing.pop(action.function_name, None)
+            self._record_success(function_spec.name)
+            self.verified.add(function_spec.name)
+            self.failing.pop(function_spec.name, None)
             if not function_spec.is_proof_required and action.target_code:
-                self.verified_snippets[action.function_name] = action.target_code
+                self.verified_snippets[function_spec.name] = _format_verified_dependency_code(
+                    self.task.target_language, action.target_code
+                )
             reward_value = score_step_reward(True, len(self.task.functions))
             if function_spec.is_proof_required:
                 breakdown = build_breakdown(1.0, proof=1.0)
@@ -412,7 +621,7 @@ class EpisodeState:
                     f"Progress: {len(self.verified)}/{len(self.task.functions)} functions verified."
                 )
         else:
-            self.failing[action.function_name] = result.error
+            self.failing[function_spec.name] = result.error
             reward_value = score_step_reward(False, len(self.task.functions))
             breakdown = build_breakdown(0.0)
             if function_spec.is_proof_required:
@@ -430,5 +639,6 @@ class EpisodeState:
                     f"LEAN error:\n{result.error}\n\n"
                     f"Hint: Check that your code matches the generated Lean mirror and the LEAN spec exactly. Use 'inspect {action.function_name}' to review the spec."
                 )
+            feedback, reward_value = self._record_failure(function_spec.name, feedback, reward_value)
 
         return reward_value, feedback, proof_compiled, breakdown

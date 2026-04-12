@@ -1,5 +1,18 @@
+"""Grader: oracle implementations, language runners, and test harness.
+
+Oracle functions are the ground truth for every task.  run_candidate_tests()
+dispatches to a language-specific runner (PythonRunner, JSRunner, RustRunner)
+that executes the agent's submission in a subprocess and compares its output
+against the oracle.
+
+Scoring helpers (score_progress, score_step_reward, clamp_open_unit) are used
+by EpisodeState to produce per-step rewards and the final episode score.
+"""
+
 from __future__ import annotations
 
+import glob
+import hashlib
 import json
 import os
 import shutil
@@ -9,7 +22,7 @@ import tempfile
 import textwrap
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from .tasks import FunctionSpec, SampleCase, Task
 from .verification_semantics import (
@@ -21,6 +34,18 @@ from .verification_semantics import (
 RUN_TESTS_MARKER = "__LEANMIGRATE_RUN_TESTS__"
 MIN_DISPLAY_SCORE = 0.01
 MAX_DISPLAY_SCORE = 0.99
+
+
+def _json_equal(a: Any, b: Any) -> bool:
+    """Compare two values treating tuples and lists as interchangeable.
+
+    JSON deserialisation always produces lists, but Python oracles may return
+    tuples.  This normalises both sides so the comparison works regardless of
+    which side uses tuples vs. lists.
+    """
+    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
+        return len(a) == len(b) and all(_json_equal(x, y) for x, y in zip(a, b))
+    return a == b
 
 
 @dataclass(frozen=True)
@@ -418,10 +443,41 @@ def _normalize_typescript_candidate(candidate_code: str) -> str:
     return "\n".join(normalized_lines)
 
 
+def _find_cargo() -> str | None:
+    """Locate cargo, checking system PATH then rustup default install location."""
+    rt = shutil.which("cargo")
+    if rt:
+        return rt
+    # rustup installs outside the system PATH — check CARGO_HOME and the default
+    cargo_home = os.environ.get("CARGO_HOME", os.path.expanduser("~/.cargo"))
+    candidate = os.path.join(cargo_home, "bin", "cargo")
+    if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+        return candidate
+    return None
+
+
+def _find_tsx() -> str | None:
+    """Locate tsx or ts-node, checking system PATH then NVM directories."""
+    rt = shutil.which("tsx") or shutil.which("ts-node")
+    if rt:
+        return rt
+    # NVM installs binaries outside the system PATH — scan versioned bin dirs.
+    nvm_bin_dirs = sorted(
+        glob.glob(os.path.expanduser("~/.nvm/versions/node/*/bin")),
+        reverse=True,  # newest version first
+    )
+    for bin_dir in nvm_bin_dirs:
+        for name in ("tsx", "ts-node"):
+            candidate = os.path.join(bin_dir, name)
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return candidate
+    return shutil.which("node")  # plain node as last resort (no TS support)
+
+
 def _run_js_candidate(
     function_name: str, candidate_code: str, cases: list[SampleCase]
 ) -> tuple[list[dict[str, Any]] | None, subprocess.CompletedProcess[str] | None, bool]:
-    runtime = shutil.which("tsx") or shutil.which("ts-node") or shutil.which("node")
+    runtime = _find_tsx()
     if runtime is None:
         return None, None, False
 
@@ -474,6 +530,197 @@ def _run_js_candidate(
         return _parse_runner_output(process.stdout), process, False
 
 
+_RUST_CACHE_DIR = Path("/tmp/lean_migrate_rust_cache")
+
+_RUST_CARGO_TOML = textwrap.dedent(
+    """
+    [package]
+    name = "candidate"
+    version = "0.1.0"
+    edition = "2021"
+
+    [dependencies]
+    serde_json = { version = "1", features = ["preserve_order"] }
+    serde = { version = "1", features = ["derive"] }
+
+    [[bin]]
+    name = "candidate"
+    path = "src/main.rs"
+    """
+).strip()
+
+_RUST_MAIN_TEMPLATE = textwrap.dedent(
+    """
+    use std::env;
+
+    {candidate_code}
+
+    fn main() {{
+        let cases_json = env::var("CASES_JSON").unwrap_or_default();
+        let cases: Vec<Vec<serde_json::Value>> = serde_json::from_str(&cases_json).unwrap_or_default();
+        let mut results = Vec::new();
+        for args in &cases {{
+            let result = std::panic::catch_unwind(|| -> serde_json::Value {{
+                {dispatch}
+            }});
+            match result {{
+                Ok(v) => results.push(serde_json::json!({{"ok": true, "value": v}})),
+                Err(_) => results.push(serde_json::json!({{"ok": false, "error": "panic"}})),
+            }}
+        }}
+        println!("{marker}" + &serde_json::to_string(&results).unwrap());
+    }}
+    """
+).strip()
+
+
+def _build_rust_binary(
+    code_hash: str,
+    candidate_code: str,
+    rust_dispatch: str,
+    cargo: str,
+) -> tuple[Path | None, str]:
+    """Build the candidate binary. Returns (binary_path, stderr). binary_path is None on failure."""
+    build_dir = _RUST_CACHE_DIR / code_hash
+    binary = build_dir / "target" / "release" / "candidate"
+    if binary.exists():
+        return binary, ""
+
+    build_dir.mkdir(parents=True, exist_ok=True)
+    (build_dir / "Cargo.toml").write_text(_RUST_CARGO_TOML)
+    src_dir = build_dir / "src"
+    src_dir.mkdir(exist_ok=True)
+
+    main_rs = (
+        "use std::panic;\n"
+        + candidate_code.rstrip()
+        + "\n\nfn main() {\n"
+        + "    let cases_json = std::env::var(\"CASES_JSON\").unwrap_or_default();\n"
+        + "    let cases: Vec<Vec<serde_json::Value>> = serde_json::from_str(&cases_json).unwrap_or_default();\n"
+        + "    let mut results: Vec<serde_json::Value> = Vec::new();\n"
+        + "    for args in &cases {\n"
+        + "        let result = panic::catch_unwind(|| -> serde_json::Value {\n"
+        + textwrap.indent(rust_dispatch.strip(), "            ")
+        + "\n        });\n"
+        + "        match result {\n"
+        + f'            Ok(v) => results.push(serde_json::json!({{"ok": true, "value": v}})),\n'
+        + f'            Err(_) => results.push(serde_json::json!({{"ok": false, "error": "panic"}})),\n'
+        + "        }\n"
+        + "    }\n"
+        + f'    println!("{RUN_TESTS_MARKER}{{}}",  serde_json::to_string(&results).unwrap());\n'
+        + "}\n"
+    )
+    (src_dir / "main.rs").write_text(main_rs)
+
+    proc = subprocess.run(
+        [cargo, "build", "--release", "--quiet"],
+        cwd=str(build_dir),
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    if proc.returncode != 0:
+        return None, proc.stderr
+    return binary, ""
+
+
+def _run_rust_binary(
+    binary: Path, cases: list[SampleCase]
+) -> tuple[list[dict[str, Any]] | None, subprocess.CompletedProcess[str] | None, bool]:
+    process = subprocess.run(
+        [str(binary)],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        env={
+            **os.environ,
+            "CASES_JSON": json.dumps([list(case.args) for case in cases]),
+        },
+    )
+    return _parse_runner_output(process.stdout), process, False
+
+
+def _run_rust_candidate(
+    function_spec: FunctionSpec,
+    candidate_code: str,
+    cases: list[SampleCase],
+) -> tuple[list[dict[str, Any]] | None, subprocess.CompletedProcess[str] | None, bool]:
+    cargo = _find_cargo()
+    if cargo is None:
+        return None, None, False
+    if not function_spec.rust_dispatch:
+        return None, None, False
+
+    code_hash = hashlib.sha256(
+        (candidate_code + function_spec.rust_dispatch).encode()
+    ).hexdigest()[:16]
+
+    try:
+        binary, build_stderr = _build_rust_binary(
+            code_hash, candidate_code, function_spec.rust_dispatch, cargo
+        )
+    except subprocess.TimeoutExpired:
+        return None, None, True
+
+    if binary is None or not binary.exists():
+        # Surface the actual compiler error so the agent can act on it
+        fake = subprocess.CompletedProcess(
+            args=[], returncode=1, stdout="", stderr=build_stderr
+        )
+        return None, fake, False
+
+    try:
+        return _run_rust_binary(binary, cases)
+    except subprocess.TimeoutExpired:
+        return None, None, True
+
+
+class LanguageRunner(Protocol):
+    def run(
+        self,
+        function_spec: FunctionSpec,
+        candidate_code: str,
+        cases: list[SampleCase],
+    ) -> tuple[list[dict[str, Any]] | None, subprocess.CompletedProcess[str] | None, bool]: ...
+
+
+class PythonRunner:
+    def run(
+        self,
+        function_spec: FunctionSpec,
+        candidate_code: str,
+        cases: list[SampleCase],
+    ) -> tuple[list[dict[str, Any]] | None, subprocess.CompletedProcess[str] | None, bool]:
+        return _run_python_candidate(function_spec.name, candidate_code, cases)
+
+
+class JSRunner:
+    def run(
+        self,
+        function_spec: FunctionSpec,
+        candidate_code: str,
+        cases: list[SampleCase],
+    ) -> tuple[list[dict[str, Any]] | None, subprocess.CompletedProcess[str] | None, bool]:
+        return _run_js_candidate(function_spec.name, candidate_code, cases)
+
+
+class RustRunner:
+    def run(
+        self,
+        function_spec: FunctionSpec,
+        candidate_code: str,
+        cases: list[SampleCase],
+    ) -> tuple[list[dict[str, Any]] | None, subprocess.CompletedProcess[str] | None, bool]:
+        return _run_rust_candidate(function_spec, candidate_code, cases)
+
+
+_RUNNERS: dict[str, LanguageRunner] = {
+    "python": PythonRunner(),
+    "typescript": JSRunner(),
+    "rust": RustRunner(),
+}
+
+
 def run_candidate_tests(
     task: Task, function_spec: FunctionSpec, candidate_code: str
 ) -> TestRunResult:
@@ -498,14 +745,26 @@ def run_candidate_tests(
             case_results=[],
         )
 
+    runner = _RUNNERS.get(task.target_language)
+    if runner is None:
+        return TestRunResult(
+            passed=False,
+            tests_passed=0,
+            tests_total=len(cases),
+            feedback=f"run_tests: no runner registered for language '{task.target_language}'.",
+            case_results=[],
+        )
+
     try:
-        if task.target_language == "python":
-            runner_output, process, _ = _run_python_candidate(
-                function_spec.name, candidate_code, cases
-            )
-        else:
-            runner_output, process, _ = _run_js_candidate(
-                function_spec.name, candidate_code, cases
+        runner_output, process, timed_out = runner.run(function_spec, candidate_code, cases)
+        if timed_out:
+            return TestRunResult(
+                passed=False,
+                tests_passed=0,
+                tests_total=len(cases),
+                feedback=f"run_tests timed out for '{function_spec.name}' (build or execution).",
+                timed_out=True,
+                case_results=[],
             )
     except subprocess.TimeoutExpired as error:
         return TestRunResult(
@@ -519,25 +778,38 @@ def run_candidate_tests(
         )
 
     if process is None:
+        _runtime_hints: dict[str, str] = {
+            "rust": "cargo not found — install the Rust toolchain (https://rustup.rs) or check PATH.",
+            "typescript": "Install node + tsx or ts-node for TypeScript tasks.",
+            "python": "Python subprocess runner failed to start.",
+        }
+        hint = _runtime_hints.get(
+            task.target_language,
+            f"No runner found for '{task.target_language}'.",
+        )
         return TestRunResult(
             passed=False,
             tests_passed=0,
             tests_total=len(cases),
-            feedback=(
-                f"run_tests could not find a runtime for '{function_spec.name}'. "
-                f"Install node, tsx, or ts-node for TypeScript tasks."
-            ),
+            feedback=f"run_tests could not find a runtime for '{function_spec.name}'. {hint}",
             case_results=[],
         )
 
     if process.returncode != 0 or runner_output is None:
         stderr = process.stderr.strip()
         stdout = process.stdout.strip()
-        feedback = (
-            f"run_tests failed for '{function_spec.name}'.\n"
-            f"Interpreter exit code: {process.returncode}\n"
-            f"stderr: {stderr[:300]}"
-        )
+        if task.target_language == "rust" and process.args == []:
+            feedback = (
+                f"run_tests failed for '{function_spec.name}'.\n"
+                f"Rust build failed (compiler error).\n"
+                f"stderr: {stderr[:300]}"
+            )
+        else:
+            feedback = (
+                f"run_tests failed for '{function_spec.name}'.\n"
+                f"Process exit code: {process.returncode}\n"
+                f"stderr: {stderr[:300]}"
+            )
         return TestRunResult(
             passed=False,
             tests_passed=0,
@@ -566,7 +838,7 @@ def run_candidate_tests(
         actual_value = actual.get("value")
         comparisons.append(
             TestCaseResult(
-                passed=actual_value == expected_value,
+                passed=_json_equal(actual_value, expected_value),
                 expected=expected_value,
                 actual=actual_value,
             )

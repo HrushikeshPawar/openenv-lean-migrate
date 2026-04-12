@@ -215,7 +215,11 @@ __marimo__/
 .streamlit/secrets.toml
 
 .env
-Hackathon.md
+# Hackathon.md
 MIGRATED_CODE_DESIGN_REPORT.md
 lean/.lake/
-
+traces*/
+*.ipynb
+.claude/
+.codex/
+.agents/

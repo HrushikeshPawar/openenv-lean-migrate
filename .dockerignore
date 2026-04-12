@@ -12,3 +12,5 @@ __pycache__
 dist
 build
 MIGRATED_CODE_DESIGN_REPORT.md
+lean/.lake/
+lean/*SpecAeneas.lean

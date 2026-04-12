@@ -20,7 +20,8 @@ app = create_app(
     LeanMigrateAction,
     LeanMigrateObservation,
     env_name="lean_migrate",
-    max_concurrent_envs=1,
+    # Allow concurrent sessions — LeanMigrateEnvironment is stateless per episode.
+    max_concurrent_envs=8,
 )
 
 

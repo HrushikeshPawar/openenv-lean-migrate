@@ -68,7 +68,7 @@ class LeanMigrateEnvironment(
         readme_content = readme_path.read_text() if readme_path.exists() else None
         return EnvironmentMetadata(
             name="lean_migrate",
-            description="Code migration environment with Lean 4 verification across three tasks.",
+            description="Code migration environment with Lean 4 formal verification across eight tasks (Python→TypeScript, JavaScript→Python, C/C++→Rust).",
             readme_content=readme_content,
             version="1.0.0",
             author="Meta",

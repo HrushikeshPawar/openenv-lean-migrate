@@ -3,17 +3,21 @@ FROM debian:bookworm-slim
 WORKDIR /app
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    bash ca-certificates clang ccache curl git libgmp-dev nodejs npm \
+    bash ca-certificates clang curl git libgmp-dev nodejs npm \
     && rm -rf /var/lib/apt/lists/*
 
 RUN npm install -g tsx typescript
+
+RUN curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal \
+    && /root/.cargo/bin/rustup default stable \
+    && /root/.cargo/bin/cargo --version
 
 RUN curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
     | sh -s -- -y --default-toolchain none
 
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
 
-ENV PATH="/root/.elan/bin:/usr/lib/ccache:$PATH" \
+ENV PATH="/root/.cargo/bin:/root/.elan/bin:$PATH" \
     LEAN_BIN=/root/.elan/bin/lean \
     LEAN_CWD=/app/env/lean \
     LEAN_PATH=/app/env/lean/.lake/build/lib \
@@ -35,7 +39,7 @@ RUN lake build AuthSpec PricingSpec SagaSpec
 WORKDIR /app/env
 RUN uv sync --locked
 
-ENV PATH="/app/env/.venv/bin:/root/.elan/bin:/usr/lib/ccache:$PATH" \
+ENV PATH="/app/env/.venv/bin:/root/.cargo/bin:/root/.elan/bin:$PATH" \
     VIRTUAL_ENV=/app/env/.venv
 
 EXPOSE 8000
