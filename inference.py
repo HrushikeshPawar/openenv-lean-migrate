@@ -49,6 +49,17 @@ def _clamp01(value: float) -> float:
     return max(0.0, min(1.0, value))
 
 
+def _clamp_open01_for_precision(value: float, decimals: int=3) -> float:
+    """Clamp a value to the open interval (0, 1), preserving strictness after formatting.
+
+    For example, with decimals=3 this guarantees the rendered value is in [0.001, 0.999].
+    """
+    quantum = 10 ** (-decimals)
+    lower = quantum
+    upper = 1.0 - quantum
+    return max(lower, min(upper, value))
+
+
 def log_step(
     step: int, action: dict, reward: float, done: bool, feedback: Optional[str]
 ) -> None:
@@ -66,9 +77,11 @@ def log_step(
 
 def log_end(success: bool, steps: int, score: float, rewards: list[float]) -> None:
     # Hackathon spec: score uses 3 decimal places; rewards list uses 2.
+    # Keep score strictly in (0, 1) after formatting to satisfy validator checks.
+    score_value = _clamp_open01_for_precision(score, decimals=3)
     rewards_value = ",".join(f"{_clamp01(r):.2f}" for r in rewards)
     print(
-        f"[END] success={str(success).lower()} steps={steps} score={_clamp01(score):.3f} rewards={rewards_value}",
+        f"[END] success={str(success).lower()} steps={steps} score={score_value:.3f} rewards={rewards_value}",
         flush=True,
     )
 
